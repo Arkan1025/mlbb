@@ -3265,12 +3265,36 @@ function renderSponsorAddPicker(teamId){
 }
 function advData(){
   var a = state.data.adv || (state.data.adv = {});
-  if(!a.ach) a.ach = {}; if(!a.pach) a.pach = {}; if(!a.hist) a.hist = {}; if(!a.mp) a.mp = {};
+  if(!a.ach) a.ach = {}; if(!a.pach) a.pach = {}; if(!a.hist) a.hist = {}; if(!a.mp) a.mp = {}; if(!a.perf) a.perf = {};
+  (state.data.nationalTeams||[]).forEach(function(nt){ (a.ach[nt.id]||[]).forEach(function(x){ delete x.ns; }); });
   return a;
 }
 var ADV_POINTS = {1:10, 2:7, 3:5, 4:3};
 function advPoints(id){ return (advData().ach[id]||[]).reduce(function(t,x){ return t+(x.pts!=null ? x.pts : (ADV_POINTS[x.p]||0)); }, advData().mp[id]||0); }
 /* poin peringkat turnamen Tim Negara */
+/* tambah poin match/peringkat dan catat asal turnamennya */
+function tpAdd(T, id, pts){
+  var A = advData(), tp = A.tp || (A.tp = {}), e = tp[T.id] || (tp[T.id] = {});
+  A.mp[id] = (A.mp[id]||0)+pts; e[id] = (e[id]||0)+pts;
+}
+/* cabut semua poin dari turnamen yang dihapus (medali dan bintang tetap) */
+function tpDrop(T){
+  var act = state.data.tournament;
+  if(!T || (act && act.id===T.id)) return;
+  var A = advData(), e = (A.tp||{})[T.id] || {};
+  Object.keys(e).forEach(function(id){ A.mp[id] = Math.max(0, (A.mp[id]||0)-e[id]); });
+  if(A.tp) delete A.tp[T.id];
+  var found = 0;
+  Object.keys(A.ach).forEach(function(id){ A.ach[id].forEach(function(x){ if(x.tid===T.id){ x.pts = 0; found++; } }); });
+  if(!found && T.awarded){   /* turnamen lama tanpa catatan: cocokkan nama dan peringkat */
+    var nm = T.name || TOUR_LABEL[T.mode] || 'Turnamen', pl = [];
+    try{ pl = placements(T); }catch(err){ console.error(err); }
+    pl.forEach(function(o){
+      var x = (A.ach[o.id]||[]).filter(function(y){ return !y.tid && y.pts!==0 && y.n===nm && y.p===o.rank; })[0];
+      if(x) x.pts = 0;
+    });
+  }
+}
 function natPlacePoints(o){
   if(o.noQualify) return 1;
   var r = o.rank;
@@ -3311,12 +3335,13 @@ function advAward(T){
     });
   }
   tournamentIncome(T, pl, nm);
+  perfLog(T);
   pl.forEach(function(o){
     var np = T.natl ? natPlacePoints(o) : null;
-    if(o.rank>4 || o.noQualify){ if(np) A.mp[o.id] = (A.mp[o.id]||0)+np; return; }
-    var aEntry = {n:nm, m:md, p:o.rank, d:now};
+    if(o.rank>4 || o.noQualify){ if(np) tpAdd(T, o.id, np); return; }
+    var aEntry = {n:nm, m:md, p:o.rank, d:now, tid:T.id};
     if(np) aEntry.pts = np;
-    if(T.region || (T.season && T.season.key!=='intl')) aEntry.ns = 1;   /* juara turnamen regional tidak mendapat bintang; bintang hanya dari turnamen internasional */
+    if(!tourIsIntl(T)) aEntry.ns = 1;   /* juara turnamen regional tidak mendapat bintang; bintang hanya dari turnamen internasional */
     (A.ach[o.id] = A.ach[o.id] || []).push(aEntry);
     if(o.rank>3) return;
     var tm = getTeam(o.id), tn = tm ? tm.name : ((T.names[o.id]||{}).name || '');
@@ -3325,7 +3350,7 @@ function advAward(T){
     var minG = Math.max(1, Math.ceil(maxG*0.4));
     list.forEach(function(pid){
       if(T.pstats[pid].g<minG) return;
-      (A.pach[pid] = A.pach[pid] || []).push({n:nm, m:md, p:o.rank, d:now, tm:tn});
+      (A.pach[pid] = A.pach[pid] || []).push({n:nm, m:md, p:o.rank, d:now, tm:tn, ns:aEntry.ns||0});
     });
   });
   saveData();
@@ -3335,17 +3360,30 @@ function advRecordTransfer(pid, from, to, fee){
   if(!H[pid]) H[pid] = [{t:from.id, n:from.name, d:null}];
   H[pid].push({t:to.id, n:to.name, d:new Date().toISOString(), f:fee||0});
 }
+function tourIsIntl(T){ return !(T.region || (T.season && T.season.key!=='intl')); }
+function achIsIntl(x){
+  if(x.ns!=null) return !x.ns;
+  if(!x.tm) return true;   /* entri tim tanpa tanda regional = internasional */
+  var A = advData().ach;   /* medali pemain lama: cocokkan dengan entri timnya */
+  for(var id in A){ for(var i=0;i<A[id].length;i++){ var y = A[id][i]; if(y.d===x.d && y.n===x.n) return !y.ns || !!natGet(id); } }
+  return true;
+}
+function globeGold(){ return '<span style="color:#C99A06;font-weight:800;font-size:12px">Int</span>'; }
 function achRowsHtml(list){
   list = list.filter(function(x){ return x.p<=3; });
   if(!list.length) return '<div class="resp-note">Belum ada achievement.</div>';
   return list.slice().reverse().map(function(x){
-    return '<div class="ach-row"><span class="m">'+advMedal(x.p)+'</span><div><b>'+esc(x.n)+'</b>'+
-      '<div class="s">'+esc(x.m)+(x.tm ? ' · '+esc(x.tm) : '')+(x.d ? ' · '+advDate(x.d) : '')+'</div></div></div>';
+    var intl = achIsIntl(x);
+    return '<div class="ach-row"><span class="m">'+(intl ? globeGold() : advMedal(x.p))+'</span><div><b'+(intl ? ' style="color:#C99A06"' : '')+'>'+esc(x.n)+'</b>'+
+      '<div class="s">'+(intl ? 'Internasional '+advMedal(x.p) : 'Region')+' · '+esc(x.m)+(x.tm ? ' · '+esc(x.tm) : '')+(x.d ? ' · '+advDate(x.d) : '')+'</div></div></div>';
   }).join('');
 }
 function achSumHtml(list){
-  var c = [0,0,0]; list.forEach(function(x){ if(x.p>=1 && x.p<=3) c[x.p-1]++; });
-  return '<span class="ach-sum"><span>🥇 '+c[0]+'</span><span>🥈 '+c[1]+'</span><span>🥉 '+c[2]+'</span></span>';
+  function cnt(intl){
+    var c = [0,0,0]; list.forEach(function(x){ if(x.p>=1 && x.p<=3 && achIsIntl(x)===intl) c[x.p-1]++; });
+    return '🥇'+c[0]+' 🥈'+c[1]+' 🥉'+c[2];
+  }
+  return '<span class="ach-sum"><span style="color:#C99A06">'+globeGold()+' '+cnt(true)+'</span><span>Region '+cnt(false)+'</span></span>';
 }
 /* ringkasan medali selalu terlihat; daftar detail terbuka saat diklik */
 function achDetailsHtml(list, title){
@@ -3354,6 +3392,14 @@ function achDetailsHtml(list, title){
 }
 function teamAchHtml(team){
   return '<div class="card" style="padding:0;margin:6px 0 10px">'+achDetailsHtml(advData().ach[team.id] || [], 'Achievement Tim')+'</div>';
+}
+function playerTeamAchHtml(team, p){
+  function card(title, l){ return '<div class="card" style="padding:0;margin-bottom:14px">'+achDetailsHtml(l, title)+'</div>'; }
+  var html = '';
+  natList().forEach(function(nt){
+    if(nt.id!==team.id && nt.players.some(function(x){ return x.srcId===p.id; })) html += card('Tim Negara · '+esc(nt.name), advData().ach[nt.id]||[]);
+  });
+  return html;
 }
 function openPlayerInfo(teamId, playerId){
   var team = getTeam(teamId), p = null;
@@ -3373,7 +3419,7 @@ function openPlayerInfo(teamId, playerId){
     '</div>';
   if(!FINANCE_ON) contractSec = '';
   var body = '<div class="transfer-who">'+avatarHtml(p.nickname, p.photo, 44)+'<div><div style="font-weight:800;font-size:15px">'+esc(p.nickname)+'</div><div style="font-size:12px;color:var(--fg-secondary)">'+esc(p.role)+' · '+esc(team.name)+(FINANCE_ON ? ' · Harga '+fmtMoney(playerValue(p)) : '')+'</div></div></div>'+
-    contractSec+'<div class="tn-sec">Achievement Pemain</div><div class="card" style="padding:0;margin-bottom:14px">'+achDetailsHtml(list, 'Medali')+'</div>'+
+    contractSec+'<div class="tn-sec">Achievement Pemain</div><div class="card" style="padding:0;margin-bottom:14px">'+achDetailsHtml(list, 'Medali')+'</div>'+playerTeamAchHtml(team, p)+
     '<div class="tn-sec">Riwayat Transfer ('+hist.length+' tim)</div>'+tlHtml;
   openSheet('Profil Pemain', body, null);
 }
@@ -3444,6 +3490,7 @@ function renderTeams(){
       tbTile('new-teams-bulk','users','Tambah Banyak Tim','Buat banyak tim sekaligus dari daftar'),
       tbTile('auto-roster-all','users','Isi Roster Otomatis','Lengkapi tim yang belum lengkap atau belum qualified'),
       tbTile('players-import','upload','Impor Pemain (JSON)','Masukkan banyak pemain dari file'),
+      totalPl ? tbTile('random-retire','history','Random Retire','Sebagian kecil pemain pensiun secara acak') : '',
       totalPl ? tbTile('randomize-cond-all','dice','Acak Kondisi','Acak kondisi seluruh pemain') : '',
       withPl>=2 ? tbTile('auto-transfer-open','transfer','Transfer Otomatis','Pindahkan pemain antar tim') : '',
       pend ? tbTile('at-undo','history','Kembalikan Transfer','Batalkan '+pend+' transfer otomatis') : ''
@@ -3505,7 +3552,7 @@ function renderTeamDetail(){
   html += logoHtml(team.name, team.logo, 64);
   html += '<div class="team-hero-info">'+
       '<div class="team-hero-name">'+esc(team.name)+teamStarsHtml(team.id)+'</div>'+
-      '<div class="team-hero-abbr">'+esc(team.abbr)+(regionOf(team) ? ' · '+esc(regionOf(team)) : ' · <span class="rg-warn">Region belum diisi (klik Edit)</span>')+(homeCountry(team) ? ' · '+esc(homeCountryNames(team)) : ' · <span class="rg-warn">Negara asal belum diisi (klik Edit)</span>')+'</div>'+
+      '<div class="team-hero-abbr">'+esc(team.abbr)+(regionOf(team) ? ' · '+esc(regionOf(team)) : ' · <span class="rg-warn">Region belum diisi (klik Edit)</span>')+(homeCountry(team) ? ' · '+homeCountries(team).map(function(c){ return '<span title="'+esc(c.name)+'" style="display:inline-block;vertical-align:middle;margin-right:4px">'+flagHtml(c,18)+'</span>'; }).join('') : ' · <span class="rg-warn">Negara asal belum diisi (klik Edit)</span>')+'</div>'+
       '<div class="team-hero-stats">'+
         '<div><div class="stat-mini-label">Rating Tim</div><div class="stat-mini-value">'+(rating?round1(rating):'—')+'</div></div>'+
         '<div><div class="stat-mini-label">Pemain</div><div class="stat-mini-value">'+team.players.length+'</div></div>'+
@@ -4126,7 +4173,7 @@ function updateRerateHint(){
     : 'Semua pemain diberi level '+RERATE_LEVELS.filter(function(l){ return l.id===rerateState.level; })[0].name+', dengan variasi kecil antar pemain.';
 }
 /* ---------- SEASONAL RATING: rating naik/turun sedikit (maks. ±3) ---------- */
-var SR_MAX = 3, srState = null;
+var SR_MAX = 6, SR_BIG = 15, SR_BIG_CHANCE = 0.1, srState = null;
 function srPlan(team){
   var perf = natPerfMap(), ids = Object.keys(perf), mean = 0;
   ids.forEach(function(id){ mean += perf[id].avg; });
@@ -4135,7 +4182,9 @@ function srPlan(team){
     var age = 0, form = 0, a = perf[p.id];
     if(AGE_ON && p.age) age = p.age<=20 ? 1 : (p.age<=25 ? 0.4 : (p.age<=28 ? -0.3 : -1));
     if(a && a.g>=3) form = Math.max(-1.5, Math.min(1.5, a.avg-mean));   /* performa turnamen, minimal 3 game */
-    var d = Math.max(-SR_MAX, Math.min(SR_MAX, age + form + (Math.random()*2.4-1.2)));
+    var d = Math.max(-SR_MAX, Math.min(SR_MAX, (age + form)*2 + (Math.random()*6-3)));
+    /* 10% pemain mengalami lonjakan besar (7 sampai 15); performa bagus lebih mungkin naik */
+    if(Math.random()<SR_BIG_CHANCE) d = (Math.random() < 0.5+form*0.2+age*0.15 ? 1 : -1) * (SR_MAX+1 + Math.random()*(SR_BIG-SR_MAX-1));
     var attrs = {};
     ATTR_KEYS.forEach(function(k){ attrs[k] = Math.max(1, Math.min(99, (p.attributes[k]||0) + Math.floor(d + Math.random()))); });
     return {p:p, attrs:attrs, old:playerRating(p), nw:playerRating({role:p.role, baseRole:p.baseRole, attributes:attrs})};
@@ -4145,7 +4194,7 @@ function openSeasonRating(){
   var teams = state.data.teams.filter(function(t){ return t.players.length; });
   if(!teams.length){ showToast('Belum ada pemain'); return; }
   srState = [];
-  var body = '<div class="resp-note" style="text-align:left;margin:0 0 10px">Perubahan kecil (sekitar maks. ±'+SR_MAX+') berdasarkan '+(AGE_ON ? 'umur, ' : '')+'performa turnamen dan sedikit keberuntungan. Ketuk nama tim untuk melihat pemainnya.</div>'+
+  var body = '<div class="resp-note" style="text-align:left;margin:0 0 10px">Umumnya berubah sedikit (maks. ±'+SR_MAX+'), dengan peluang 10% lonjakan sampai ±'+SR_BIG+'. Berdasarkan '+(AGE_ON ? 'umur, ' : '')+'performa turnamen dan sedikit keberuntungan. Ketuk nama tim untuk melihat pemainnya.</div>'+
     teams.map(function(t){
       var before = teamRating(t), plan = srPlan(t);
       srState = srState.concat(plan);
@@ -4412,11 +4461,24 @@ function natCreate(countryId){
   natList().push(nt); natAuto(nt); saveData(); return nt;
 }
 /* Performa pemain dari semua turnamen (aktif, tersimpan, dan bagian season). Pemain tim negara dihitung ke pemain aslinya (srcId). */
+/* catat performa tiap turnamen selesai (region / internasional) agar history tidak hilang */
+function perfLog(T){
+  if(T.logged || !T.pstats) return;
+  var P = advData().perf, k = tourIsIntl(T) ? 'i' : 'r', srcOf = {};
+  natList().forEach(function(nt){ nt.players.forEach(function(p){ if(p.srcId) srcOf[p.id] = p.srcId; }); });
+  Object.keys(T.pstats).forEach(function(pid){
+    var st = T.pstats[pid]; if(!st || !(st.g>0)) return;
+    var id = srcOf[pid] || pid, e = P[id] || (P[id] = {}), a = e[k] || (e[k] = {g:0, rt:0, k:0, d:0, a:0, mvp:0});
+    ['g','rt','k','d','a','mvp'].forEach(function(f){ a[f] += st[f]||0; });
+  });
+  T.logged = true;
+}
 function natPerfMap(){
   var Ts = [], seen = {};
   function add(T){
     if(!T || !T.pstats) return;
     var key = T.sid || T.id; if(key){ if(seen[key]) return; seen[key] = 1; } else if(Ts.indexOf(T)>=0) return;
+    if(T.logged) return;
     Ts.push(T);
   }
   add(state.data.tournament);
@@ -4426,10 +4488,21 @@ function natPerfMap(){
   var srcOf = {};
   (state.data.nationalTeams || []).forEach(function(nt){ (nt.players||[]).forEach(function(p){ if(p.srcId) srcOf[p.id] = p.srcId; }); });
   var agg = {}, sumRt = 0, sumG = 0;
+  var P = advData().perf;
+  Object.keys(P).forEach(function(id){
+    ['r','i'].forEach(function(k){
+      var st = P[id][k]; if(!st) return;
+      var a = agg[id] || (agg[id] = {g:0, rt:0, k:0, d:0, a:0, mvp:0, xg:0, xrt:0});
+      ['g','rt','k','d','a','mvp'].forEach(function(f){ a[f] += st[f]; });
+      if(k==='i'){ a.xg += st.g*0.5; a.xrt += st.rt*0.5; }   /* internasional berbobot 1,5x */
+      sumRt += st.rt; sumG += st.g;
+    });
+  });
   Ts.forEach(function(T){
     Object.keys(T.pstats).forEach(function(pid){
       var st = T.pstats[pid]; if(!st || !(st.g>0)) return;
-      var id = srcOf[pid] || pid, a = agg[id] || (agg[id] = {g:0, rt:0, k:0, d:0, a:0, mvp:0});
+      var id = srcOf[pid] || pid, a = agg[id] || (agg[id] = {g:0, rt:0, k:0, d:0, a:0, mvp:0, xg:0, xrt:0});
+      if(tourIsIntl(T)){ a.xg += st.g*0.5; a.xrt += (st.rt||0)*0.5; }
       a.g += st.g; a.rt += st.rt||0; a.k += st.k||0; a.d += st.d||0; a.a += st.a||0; a.mvp += st.mvp||0;
       sumRt += st.rt||0; sumG += st.g;
     });
@@ -4439,7 +4512,7 @@ function natPerfMap(){
     var a = agg[id];
     a.avg = a.rt/a.g;
     a.kda = (a.k+a.a)/Math.max(1, a.d);
-    a.score = (a.rt + mean*PRIOR)/(a.g + PRIOR) + Math.min(0.3, (a.mvp/a.g)*0.5);
+    a.score = (a.rt + a.xrt + mean*PRIOR)/(a.g + a.xg + PRIOR) + (a.xg ? 0.15 : 0) + Math.min(0.3, (a.mvp/a.g)*0.5);
   });
   return agg;
 }
@@ -4456,8 +4529,8 @@ function natCandidates(nt, role, onlyCountry){
   /* urutan: yang punya data turnamen lebih dulu (skor performa tertinggi), sisanya menurut rating atribut */
   out.sort(function(a,b){
     if(!!a.perf !== !!b.perf) return a.perf ? -1 : 1;
-    if(a.perf) return (b.perf.score-a.perf.score) || (b.r-a.r);
-    return b.r-a.r;
+    if(a.perf) return (b.perf.score-a.perf.score) || (natPure ? 0 : b.r-a.r);
+    return natPure ? 0 : b.r-a.r;
   });
   return out;
 }
@@ -4476,10 +4549,15 @@ function natAssign(nt, role, srcId){
 }
 function natCmp(a, b){
   if(!!a.perf !== !!b.perf) return a.perf ? -1 : 1;
-  if(a.perf) return (b.perf.score-a.perf.score) || (b.r-a.r);
-  return b.r-a.r;
+  if(a.perf) return (b.perf.score-a.perf.score) || (natPure ? 0 : b.r-a.r);
+  return natPure ? 0 : b.r-a.r;
 }
+var natPure = false;   /* true saat susun ulang: hanya history performa */
 function natAuto(nt, reset){
+  natPure = !!reset;
+  try{ return natFill(nt, reset); } finally { natPure = false; }
+}
+function natFill(nt, reset){
   var added = 0;
   if(reset) nt.players = [];
   /* 1) starter dari pemain negara ini yang rolenya sesuai */
@@ -4662,7 +4740,7 @@ function renderNational(){
   natSyncAll();
   var L = natList().slice().sort(function(a,b){ return a.name.localeCompare(b.name); });
   var html = '<div class="view-head"><div><div class="view-title">Tim Negara</div><div class="view-desc">Susun tim yang mewakili sebuah negara dengan memilih sendiri pemainnya dari tim klub. Tim negara bisa dipakai di Simulasi dan di Turnamen (pilih cakupan Tim Negara).</div></div>'+
-    '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-secondary btn-sm" data-action="nat-auto-all">'+iconSvg('flag')+' Buat Otomatis</button><button class="btn btn-primary btn-sm" data-action="nat-new">'+iconSvg('plus')+' Buat Tim Negara</button></div></div>';
+    '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-secondary btn-sm" data-action="nat-auto-all">'+iconSvg('flag')+' Buat Otomatis</button><button class="btn btn-secondary btn-sm" data-action="nat-reset-all">Susun Ulang dari Performa</button><button class="btn btn-primary btn-sm" data-action="nat-new">'+iconSvg('plus')+' Buat Tim Negara</button></div></div>';
   if(!L.length){
     html += '<div class="card empty-state">'+iconSvg('flag')+'<div class="t">Belum ada tim negara</div><div class="s">Buat tim untuk sebuah negara, lalu pilih pemain yang mewakilinya.</div><div style="margin-top:14px"><button class="btn btn-primary" data-action="nat-new">'+iconSvg('plus')+' Buat Tim Negara</button></div></div>';
     root.innerHTML = html; return;
@@ -5215,6 +5293,22 @@ function saveplayerFormValidateAndSave(){
   closeModal();
   showToast(s.isEdit?'Pemain diperbarui':'Pemain ditambahkan');
   renderTeamDetail();
+}
+/* random retire: tiap pemain klub punya peluang 5% pensiun, minimal 1 pemain */
+function randomRetire(){
+  var all = [];
+  state.data.teams.forEach(function(t){ t.players.forEach(function(p){ all.push({t:t, p:p}); }); });
+  if(!all.length){ showToast('Belum ada pemain'); return; }
+  var out = all.filter(function(o){ return Math.random() < (AGE_ON && o.p.age>=29 ? 0.2 : 0.05); });
+  if(!out.length) out = [all[Math.floor(Math.random()*all.length)]];
+  var names = out.map(function(o){ return o.p.nickname+' ('+o.t.name+')'; }).join(', ');
+  openConfirm('Pensiunkan '+out.length+' pemain?', names+'. Mereka akan dihapus permanen dari roster.', 'Pensiunkan', function(){
+    out.forEach(function(o){
+      o.t.players = o.t.players.filter(function(p){ return p.id!==o.p.id; });
+      normalizeTeam(o.t);
+    });
+    saveData(); renderTeams(); showToast(out.length+' pemain pensiun');
+  });
 }
 function deletePlayerConfirmed(teamId, playerId){
   var team = getTeam(teamId);
@@ -5947,7 +6041,7 @@ function countryRankRows(rk){
     var ps = (by[c.id]||[]).map(function(p){ return {p:p, r:playerRating(p)}; }).sort(function(a,b){ return b.r-a.r; });
     var top = ps.slice(0,5), ts = teamsBy[c.id]||[];
     var rating = top.length ? top.reduce(function(a,x){ return a+x.r; },0)/top.length : 0;
-    var stars = ts.reduce(function(a,t){ return a+teamTitles(t.id); },0) + natList().reduce(function(a,n){ return a+(n.countryId===c.id ? teamTitles(n.id) : 0); },0);
+    var stars = natList().reduce(function(a,n){ return a+(n.countryId===c.id ? teamTitles(n.id) : 0); },0);
     var points = natList().reduce(function(a,n){ return a+(n.countryId===c.id ? advPoints(n.id) : 0); },0);
     return { c:c, name:c.name, rating:rating, full:top.length>=5, nP:ps.length, nT:ts.length,
       best:top.length ? top[0].p.nickname : '', stars:stars, points:points,
@@ -6018,7 +6112,7 @@ function renderRankings(){
   }
 
   var desc = isC
-    ? ((rk.csort||'rating')==='stars' ? 'Total bintang juara dari Tim Negara dan tim klub yang berasal dari negara ini.'
+    ? ((rk.csort||'rating')==='stars' ? 'Total bintang juara Tim Negara.'
       : (rk.csort==='points' ? 'Point Tim Negara: menang match (Bo1 = 1 … Bo7 = 7) ditambah peringkat turnamen Tim Negara (20, 18, 15, 12, 9, 6, 3; tidak lolos grup = 1).' : 'Rating negara = rata-rata 5 pemain terbaiknya di semua klub. Negara dengan kurang dari 5 pemain berada di bawah.'))
     : rk.tab==='teams'
     ? (rk.tsort==='stars' ? 'Diurutkan berdasarkan jumlah juara 1 (bintang). Seri diurutkan dengan rating.'
@@ -7344,7 +7438,7 @@ function tourFinish(T, m, wa, wb, games){
   m.wa = wa; m.wb = wb; m.games = games; m.played = true; m.winner = wa>wb ? m.a : m.b; m.loser = wa>wb ? m.b : m.a;
   tourMatchIncome(T, m, wa, wb);
   /* poin kemenangan match: Bo1 = 1, Bo3 = 3, Bo5 = 5, Bo7 = 7 */
-  if(state.ctx!=='story' && T===state.data.tournament){ var mp = advData().mp; mp[m.winner] = (mp[m.winner]||0)+m.bo; }
+  if(state.ctx!=='story' && T===state.data.tournament)tpAdd(T, m.winner, m.bo);
   if(T.phase==='league' && T.gsys==='ko' && T.gb && m.g!=null && T.gb[m.g]){
     var GB = T.gb[m.g];
     tourKoSettle(GB);
@@ -7812,7 +7906,7 @@ function tourFxRow(T, m){
   return '<div class="fx"'+(m.played && m.games && m.games.length ? ' data-action="tour-detail" data-id="'+m.id+'"' : '')+'>'+(T.groups && m.g!=null ? '<span class="fx-g">'+esc(T.groups[m.g].name)+'</span>' : '')+'<div class="tm'+(wA?' w':(m.played?' lo':''))+'">'+tAv(T,m.a,24)+'<span>'+esc(tName(T,m.a))+tStars(m.a)+'</span></div>'+
     '<div class="sc'+(m.played?'':' vs')+'">'+(m.played ? m.wa+' – '+m.wb : 'Bo'+m.bo)+'</div>'+
     '<div class="tm r'+(wB?' w':(m.played?' lo':''))+'">'+tAv(T,m.b,24)+'<span>'+esc(tName(T,m.b))+tStars(m.b)+'</span></div>'+
-    ((m.played || !ready) ? '<span class="fx-play"></span>' : '<button class="icon-btn fx-play" title="Tonton live" data-action="tour-watch" data-id="'+m.id+'">'+iconSvg('play')+'</button>')+'</div>';
+    ((m.played || !ready) ? '<span class="fx-play"></span>' : '<span class="fx-play" style="display:flex;gap:4px;width:auto"><button class="icon-btn" title="Tonton live" data-action="tour-watch" data-id="'+m.id+'">'+iconSvg('play')+'</button><button class="icon-btn" title="Isi skor manual" data-action="ms-open" data-id="'+m.id+'">✎</button></span>')+'</div>';
 }
 function tourFixturesHtml(T){
   if(T.gsys==='ko' && T.gb){
@@ -7831,8 +7925,114 @@ function tourFixturesHtml(T){
     return '<div class="fx-md">Matchday '+md+'</div><div class="card">'+byMd[md].map(function(m){ return tourFxRow(T, m); }).join('')+'</div>';
   }).join('');
 }
+/* ---------- ISI SKOR & STATISTIK MANUAL ---------- */
+var msState = null;
+function msBlank(tA, tB, winnerId){
+  function side(t){ return {players:getLineup(t).map(function(p){ return {playerId:p.id, nickname:p.nickname, role:p.role, k:0, d:0, a:0, dmg:0, turretDmg:0, dmgTaken:0, rating:6, cond:p.cond, participation:0}; })}; }
+  return {winnerId:winnerId, mvpId:null, durationMin:15, teamA:side(tA), teamB:side(tB)};
+}
+/* simulasikan game sampai pemenangnya sama dengan skor yang diisi */
+function msSim(tA, tB, winnerId){
+  var r = null;
+  for(var i=0;i<200;i++){ r = simulateMatch(tA, tB); if(r.winnerId===winnerId) return r; }
+  r.winnerId = winnerId; return r;
+}
+function msOpen(id){
+  var T = curT(), m = T && tourFind(T, id); if(!m || m.played || !m.a || !m.b) return;
+  var tA = getTeam(m.a), tB = getTeam(m.b);
+  if(!tA || !tB || !rosterComplete(tA) || !rosterComplete(tB)){ showToast('Roster tim belum lengkap'); return; }
+  msState = {id:id, games:null};
+  var need = boNeed(m.bo);
+  function inp(i, t){ return '<label style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px"><b>'+esc(t.name)+'</b><input id="'+i+'" type="number" min="0" max="'+need+'" value="0" style="width:64px;padding:8px;text-align:center"></label>'; }
+  openSheet('Isi Skor · Bo'+m.bo, inp('msA', tA)+inp('msB', tB)+'<div class="resp-note">Pemenang harus mencapai '+need+' game.</div><div id="msStats"></div>',
+    '<button class="btn btn-secondary" data-action="ms-stats">Isi Statistik</button><button class="btn btn-secondary" data-action="ms-auto">Isi Statistik Otomatis</button><button class="btn btn-primary" data-action="ms-save">Simpan</button>');
+}
+/* siapkan form statistik sesuai skor; kembalikan false jika skor tidak valid */
+function msBuild(){
+  var T = curT(), m = T && msState && tourFind(T, msState.id); if(!m) return false;
+  var tA = getTeam(m.a), tB = getTeam(m.b), need = boNeed(m.bo);
+  var wa = Number(document.getElementById('msA').value), wb = Number(document.getElementById('msB').value);
+  if(!(Number.isInteger(wa) && Number.isInteger(wb) && wa>=0 && wb>=0 && Math.max(wa,wb)===need && Math.min(wa,wb)<need)){ showToast('Skor tidak valid: pemenang harus '+need+' game'); return false; }
+  if(msState.games && msState.wa===wa && msState.wb===wb) return true;
+  var aWin = wa>wb, order = [], i;
+  for(i=0;i<Math.min(wa,wb);i++) order.push(aWin ? tB.id : tA.id);
+  for(i=0;i<need;i++) order.push(aWin ? tA.id : tB.id);
+  msState.wa = wa; msState.wb = wb; msState.games = order.map(function(w){ return msBlank(tA, tB, w); });
+  msRender(tA, tB);
+  return true;
+}
+function msRender(tA, tB){
+  function num(g, s, i, f, v){ return '<input type="number" min="0" data-ms="'+[g,s,i,f].join('.')+'" placeholder="0" value="'+v+'" style="width:44px;padding:4px;text-align:center">'; }
+  document.getElementById('msStats').innerHTML = msState.games.map(function(r, g){
+    var rows = ['teamA','teamB'].map(function(s){
+      return '<div style="font-weight:700;margin-top:8px">'+esc(s==='teamA' ? tA.name : tB.name)+'</div>'+r[s].players.map(function(p, i){
+        return '<div style="display:flex;gap:5px;align-items:center;padding:3px 0;font-size:12.5px"><span style="flex:1">'+esc(p.nickname)+' <small style="font-size:10px;color:var(--fg-secondary)">'+esc(p.role)+'</small></span>'+num(g,s,i,'k',msShown(p,'k'))+num(g,s,i,'d',msShown(p,'d'))+num(g,s,i,'a',msShown(p,'a'))+'<input type="radio" name="msMvp'+g+'" value="'+p.playerId+'"'+(r.mvpId===p.playerId ? ' checked' : '')+' title="MVP"></div>';
+      }).join('');
+    }).join('');
+    return '<details class="card" style="padding:10px;margin-top:8px"'+(g===0 ? ' open' : '')+'><summary style="cursor:pointer;font-weight:700">Game '+(g+1)+' · menang '+esc(r.winnerId===tA.id ? tA.name : tB.name)+'</summary><div class="resp-note">Kolom: K · D · A · MVP</div>'+rows+'</details>';
+  }).join('');
+}
+/* isi kolom: angka manual atau hasil otomatis; kosong bila belum diisi */
+function msShown(p, f){ return ((p.man && p.man[f]) || p.auto) ? String(p[f]) : ''; }
+function msRate(p){ p.rating = round1(clamp(6+(p.k+0.6*p.a-p.d)*0.25, 3, 10)); }
+/* salin isian form ke data game, sambil menandai yang diisi sendiri */
+function msRead(){
+  document.querySelectorAll('[data-ms]').forEach(function(el){
+    var x = el.dataset.ms.split('.'), p = msState.games[x[0]][x[1]].players[x[2]], f = x[3];
+    if(el.value===msShown(p, f)) return;
+    p.man = p.man || {};
+    p.man[f] = el.value!=='';
+    p[f] = Math.max(0, Math.floor(Number(el.value)||0));
+    msRate(p);
+  });
+  msState.games.forEach(function(r, g){
+    var c = document.querySelector('input[name="msMvp'+g+'"]:checked');
+    if(c && c.value!==r.mvpId){ r.mvpId = c.value; r.mvpMan = true; }
+  });
+}
+/* isi otomatis tanpa mengubah KDA dan MVP yang sudah diisi sendiri */
+function msFill(tA, tB, old){
+  var r = msSim(tA, tB, old.winnerId), keep = {};
+  old.teamA.players.concat(old.teamB.players).forEach(function(p){ keep[p.playerId] = p.man; });
+  r.teamA.players.concat(r.teamB.players).forEach(function(p){
+    p.auto = true;
+    var man = keep[p.playerId]; if(!man) return;
+    var src = old.teamA.players.concat(old.teamB.players).filter(function(o){ return o.playerId===p.playerId; })[0];
+    var changed = false;
+    ['k','d','a'].forEach(function(f){ if(man[f]){ p[f] = src[f]; changed = true; } });
+    p.man = man; if(changed) msRate(p);
+  });
+  if(old.mvpMan){ r.mvpId = old.mvpId; r.mvpMan = true; }
+  r.auto = true;
+  return r;
+}
+function msAction(action){
+  if(!msBuild()) return;
+  var T = curT(), m = tourFind(T, msState.id), tA = getTeam(m.a), tB = getTeam(m.b);
+  if(action==='ms-stats') return;
+  if(action==='ms-auto'){
+    msRead();
+    msState.games = msState.games.map(function(r){ return msFill(tA, tB, r); });
+    msRender(tA, tB); return;
+  }
+  msRead();
+  if(m.played) return;
+  var games = msState.games.map(function(r){
+    var all = r.teamA.players.concat(r.teamB.players);
+    if(!r.auto && !all.some(function(p){ return p.man && (p.man.k||p.man.d||p.man.a); })) r = msFill(tA, tB, r);   /* statistik kosong diisi otomatis */
+    if(!r.mvpId){
+      r.mvpId = (r.winnerId===tA.id ? r.teamA : r.teamB).players.slice().sort(function(x,y){ return y.rating-x.rating; })[0].playerId;
+    }
+    return tourRecordGame(T, tA, tB, r);
+  });
+  state.tourLive = null;
+  tourFinish(T, m, msState.wa, msState.wb, games);
+  msState = null;
+  if(T.phase==='done') state.tourTab = 'awards';
+  saveData(); closeModal(); renderTournament(); showToast('Hasil pertandingan disimpan');
+}
 function playBtn(m){
-  return (m.a && m.b && !m.played) ? '<button class="bk-play" data-action="tour-watch" data-id="'+m.id+'">'+iconSvg('play')+' Tonton Live</button>' : '';
+  return (m.a && m.b && !m.played) ? '<button class="bk-play" data-action="tour-watch" data-id="'+m.id+'">'+iconSvg('play')+' Tonton Live</button><button class="bk-play" data-action="ms-open" data-id="'+m.id+'">Isi Skor</button>' : '';
 }
 /* akumulasi statistik pemain dari seluruh game dalam satu pertandingan (seri) */
 function tourAggPlayers(games, key){
@@ -8570,7 +8770,7 @@ function tsvOpen(sid){
 }
 function tsvDelete(sid){
   var i = tsvIndex(sid); if(i<0) return;
-  tsvList().splice(i,1); saveData(); renderCurrentView(); showToast('Turnamen tersimpan dihapus');
+  tpDrop(tsvList().splice(i,1)[0].T); saveData(); renderCurrentView(); showToast('Turnamen tersimpan dihapus');
 }
 function savedToursHtml(){
   var L = tsvList(), act = state.data.tournament;
@@ -9576,6 +9776,7 @@ document.addEventListener('click', function(e){
     openConfirm('Hapus Seluruh Pemain?', 'Seluruh '+dn+' pemain dari '+dt+' tim akan dihapus permanen. Tim, logo, dan region tetap ada, tetapi semua roster menjadi kosong. Tindakan ini tidak bisa dibatalkan.', 'Hapus Semua', function(){ deleteAllPlayersConfirmed(); });
     return;
   }
+  if(action==='random-retire'){ randomRetire(); return; }
   if(action==='delete-player'){
     var pteam = getTeam(target.dataset.team);
     var pplayer = pteam.players.filter(function(p){ return p.id===target.dataset.player; })[0];
@@ -9751,6 +9952,12 @@ document.addEventListener('click', function(e){
   if(action==='go-simulate-with'){ state.simPick.a = target.dataset.id; state.simPick.b = null; setView('simulate'); return; }
   if(action==='nat-new'){ openNatCreate(); return; }
   if(action==='nat-auto-all'){ natAutoAll(); return; }
+  if(action==='nat-reset-all'){
+    if(!natList().length){ showToast('Belum ada tim negara'); return; }
+    if(!target.dataset.sure){ target.dataset.sure = '1'; target.textContent = 'Klik lagi untuk susun ulang semua'; return; }
+    natList().forEach(function(nt){ natAuto(nt, true); });
+    saveData(); renderNational(); showToast('Susunan '+natList().length+' tim negara disusun ulang dari performa'); return;
+  }
   if(action==='nat-create'){ var ntc = natCreate(target.dataset.id); if(ntc){ closeModal(); renderNational(); showToast('Tim negara '+ntc.name+' dibuat'); } return; }
   if(action==='nat-create-filter'){ state.natCreateFilter = target.dataset.v; openNatCreate(); return; }
   if(action==='open-nat'){ state.currentNatId = target.dataset.id; setView('natDetail'); return; }
@@ -9831,14 +10038,14 @@ document.addEventListener('click', function(e){
   if(action==='tour-saved-open'){ tsvOpen(target.dataset.sid); return; }
   if(action==='tour-saved-del-all'){
     var sn = tsvList().length; if(!sn) return;
-    openConfirm('Hapus semua turnamen tersimpan?', 'Seluruh '+sn+' turnamen di arsip akan dihapus permanen. Turnamen yang sedang aktif di halaman Turnamen tidak ikut terhapus. Tindakan ini tidak bisa dibatalkan.', 'Hapus Semua', function(){
-      state.data.savedTours = []; saveData(); renderCurrentView(); showToast(sn+' turnamen tersimpan dihapus');
+    openConfirm('Hapus semua turnamen tersimpan?', 'Seluruh '+sn+' turnamen di arsip akan dihapus permanen. Point ranking dari turnamen yang dihapus ikut hilang. Turnamen yang sedang aktif di halaman Turnamen tidak ikut terhapus. Tindakan ini tidak bisa dibatalkan.', 'Hapus Semua', function(){
+      tsvList().forEach(function(en){ tpDrop(en.T); }); state.data.savedTours = []; saveData(); renderCurrentView(); showToast(sn+' turnamen tersimpan dihapus');
     });
     return;
   }
   if(action==='tour-saved-del'){
     var dsid = target.dataset.sid, dE = tsvList()[tsvIndex(dsid)];
-    openConfirm('Hapus turnamen tersimpan?', '"'+(dE ? dE.T.name : '')+'" akan dihapus permanen dari daftar tersimpan.', 'Hapus', function(){ tsvDelete(dsid); });
+    openConfirm('Hapus turnamen tersimpan?', '"'+(dE ? dE.T.name : '')+'" akan dihapus permanen dari daftar tersimpan. Point ranking dari turnamen ini ikut hilang.', 'Hapus', function(){ tsvDelete(dsid); });
     return;
   }
   if(action==='tour-new'){
@@ -9957,6 +10164,8 @@ document.addEventListener('click', function(e){
   if(action==='bk-arrange'){ bkArrangeAction(target.dataset.key, target.dataset.mode); return; }
   if(action==='tour-tab'){ state.tourTab = target.dataset.tab; renderTournament(); return; }
   if(action==='tour-stat'){ state.tourStat = target.dataset.s; renderTournament(); return; }
+  if(action==='ms-open'){ msOpen(target.dataset.id); return; }
+  if(action==='ms-stats' || action==='ms-auto' || action==='ms-save'){ msAction(action); return; }
   if(action==='tour-watch'){ tourWatch(target.dataset.id); return; }
   if(action==='tour-game'){ tourWatchGame(); return; }
   if(action==='tour-run'){ tourRun(target.dataset.kind); return; }
